@@ -1,0 +1,464 @@
+# IA7060 - HW8 - Association rules
+# Data: Bakery_sales.csv (Kaggle "French Bakery Daily Sales"), one French bakery, Jan 2021 - Sep 2022
+# columns: date, time, ticket_number, article, Quantity, unit_price
+# Research question: which products are bought together in 2021, which marketing actions follow from
+# these rules, and do the rules (and the money they bring) still hold in 2022?
+# Plan: rules from year 1 (Jan-Sep 2021) -> marketing actions -> same rules in year 2 (Jan-Sep 2022)
+# -> compare the rules and the revenue of both years.
+
+from itertools import combinations
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+pd.set_option("display.width", 170)
+pd.set_option("display.max_columns", 20)
+pd.set_option("display.max_colwidth", 60)
+
+FILE = "Bakery_sales.csv"
+YEAR1, YEAR2 = 2021, 2022
+LAST_MONTH = 9            # the file stops at the end of September 2022, so both years use January - September
+
+# minimum requirements, fixed before looking at the rules
+MIN_SUPPORT = 0.003       # the items appear together in at least 0.3% of the baskets (about 180 baskets, 20 a month)
+MIN_CONFIDENCE = 0.20     # at least 1 customer in 5 with the condition also buys the result
+MIN_LIFT = 2.0            # the condition makes the result at least 2 times more likely than in a random basket
+MAX_ITEMS = 3             # at most 3 items: 2 conditions + 1 result (baskets have 1.7 products on average)
+CONVERSION = 0.10         # example for the value of an action: 10% of the target baskets add the result
+
+SLOTS = ["Morning", "Midday", "Afternoon"]      # virtual items: time of the purchase
+C1 = "#4a86c8"            # year 1 (2021)
+C2 = "#c0392b"            # year 2 (2022)
+C_DARK = "#124b5c"
+
+
+def save(name):
+    plt.tight_layout()
+    plt.savefig(name, dpi=200)
+    plt.show()
+    plt.close()
+
+
+# Step 1: data and cleaning
+print("\n----- STEP 1: DATA AND CLEANING -----")
+
+df = pd.read_csv(FILE)
+df = df.drop(columns=df.columns[0])                  # first column is only the old row number
+print("Shape:", df.shape)
+print("Missing values:", df.isna().sum().sum())
+
+df["date"] = pd.to_datetime(df["date"])
+df["price"] = df["unit_price"].str.replace(" €", "").str.replace(",", ".").astype(float)
+df["year"] = df["date"].dt.year
+print("From", df["date"].min().date(), "to", df["date"].max().date())
+
+# lines that are not a normal sale
+returns = df["Quantity"] <= 0                        # returns / cancelled lines (negative quantity)
+free = (df["price"] == 0) | (df["article"] == ".")   # price 0 or no product name
+slicing = df["article"] == "COUPE"                   # "coupe" = bread slicing service (0.15 EUR), not a product
+print("returns (quantity <= 0):", returns.sum())
+print("price 0 or no name:", free.sum())
+print("bread slicing service (COUPE):", slicing.sum())
+df = df[~(returns | free | slicing)]
+
+# same months in both years, so that the season does not change the comparison
+df = df[df["date"].dt.month <= LAST_MONTH].copy()
+df["revenue"] = df["Quantity"] * df["price"]
+hour = df["time"].str[:2].astype(int)
+df["slot"] = np.select([hour < 11, hour < 14], ["Morning", "Midday"], "Afternoon")
+print("Lines kept (Jan - Sep of both years):", len(df))
+print("Products:", df["article"].nunique())
+
+
+# Step 2: descriptives of both years
+print("\n----- STEP 2: THE TWO YEARS -----")
+
+basket_size = df.groupby("ticket_number")["article"].nunique()
+summary = df.groupby("year").agg(baskets=("ticket_number", "nunique"), products_sold=("Quantity", "sum"),
+                                 revenue=("revenue", "sum"))
+summary["products_per_basket"] = df.groupby("year").apply(
+    lambda d: d.groupby("ticket_number")["article"].nunique().mean())
+summary["one_product_baskets"] = df.groupby("year").apply(
+    lambda d: (d.groupby("ticket_number")["article"].nunique() == 1).mean())
+summary["revenue_per_basket"] = summary["revenue"] / summary["baskets"]
+print(summary.round(3).T)
+print("change 2022 vs 2021 (%):")
+print(((summary.loc[YEAR2] / summary.loc[YEAR1] - 1) * 100).round(1))
+
+# prices went up in 2022: revenue of 2022 if the 2021 prices had been kept
+price1 = df[df["year"] == YEAR1].groupby("article")["price"].median()
+d2 = df[df["year"] == YEAR2]
+rev2_at_price1 = (d2["Quantity"] * d2["article"].map(price1).fillna(d2["price"])).sum()
+rev1, rev2 = summary.loc[YEAR1, "revenue"], summary.loc[YEAR2, "revenue"]
+print(f"revenue {YEAR1}: {rev1:,.0f} EUR, {YEAR2}: {rev2:,.0f} EUR ({(rev2 / rev1 - 1) * 100:+.1f}%)")
+print(f"{YEAR2} at {YEAR1} prices: {rev2_at_price1:,.0f} EUR ({(rev2_at_price1 / rev1 - 1) * 100:+.1f}%)"
+      f" -> price effect {rev2 - rev2_at_price1:,.0f} EUR, volume effect {rev2_at_price1 - rev1:,.0f} EUR")
+
+top = df[df["year"] == YEAR1].groupby("article")["ticket_number"].nunique().sort_values(ascending=False).head(12)
+prices = df.groupby(["article", "year"])["price"].median().unstack()
+print("most sold products and their price:")
+print(prices.loc[top.index])
+
+slot_share = df.groupby(["year", "slot"])["ticket_number"].nunique().unstack()
+print("baskets by time of day:\n", slot_share[SLOTS])
+
+share = df.groupby(["article", "year"])["ticket_number"].nunique().unstack()
+share = share.div(summary["baskets"], axis=1) * 100
+share = share.loc[top.index[::-1]]
+fig, ax = plt.subplots(figsize=(11, 6))
+y = np.arange(len(share))
+ax.barh(y + 0.2, share[YEAR1], 0.4, color=C1, label=f"Jan-Sep {YEAR1}")
+ax.barh(y - 0.2, share[YEAR2], 0.4, color=C2, label=f"Jan-Sep {YEAR2}")
+ax.set_yticks(y, [a.title().replace("Au ", "au ").replace("Aux ", "aux ") for a in share.index])
+ax.set_xlabel("% of baskets with the product")
+ax.legend()
+ax.set_title("The 12 most bought products, in both years")
+save("step2_top_products.png")
+
+
+# Step 3: baskets and items
+print("\n----- STEP 3: BASKETS AND ITEMS -----")
+
+# one ticket = one basket; each product bought = one item; the time of day is added as a virtual item
+def make_baskets(year):
+    d = df[df["year"] == year]
+    table = pd.crosstab(d["ticket_number"], d["article"]) > 0
+    slot = d.groupby("ticket_number")["slot"].first()
+    for s in SLOTS:
+        table[s] = slot.loc[table.index] == s
+    return table
+
+
+B1 = make_baskets(YEAR1)
+B2 = make_baskets(YEAR2)
+print(f"{YEAR1}: {B1.shape[0]} baskets, {B1.shape[1]} items")
+print(f"{YEAR2}: {B2.shape[0]} baskets, {B2.shape[1]} items")
+print("first 5 baskets of", YEAR1)
+for t in B1.index[:5]:
+    print("  ticket", int(t), ":", ", ".join(B1.columns[B1.loc[t]]))
+
+N = B1.shape[1]
+print(f"possible rules with 2 items: N x (N - 1) = {N * (N - 1):,}")
+total = sum(len(list(combinations(range(N), k))) * k for k in range(2, MAX_ITEMS + 1))
+print(f"possible rules with 2 to {MAX_ITEMS} items (one result): {total:,}")
+
+
+# Step 4: one rule by hand: If Croissant then Pain au chocolat (year 1)
+print("\n----- STEP 4: ONE RULE BY HAND -----")
+
+n1 = len(B1)
+tab = pd.crosstab(B1["CROISSANT"], B1["PAIN AU CHOCOLAT"], margins=True, margins_name="sum")
+tab = tab.loc[[True, False, "sum"], [True, False, "sum"]]
+tab.index = ["Croissant yes", "Croissant no", "column sum"]
+tab.columns = ["Pain au chocolat yes", "Pain au chocolat no", "row sum"]
+print(tab)
+cov = B1["CROISSANT"].mean()
+sup = (B1["CROISSANT"] & B1["PAIN AU CHOCOLAT"]).mean()
+conf = sup / cov
+exp_ = B1["PAIN AU CHOCOLAT"].mean()
+print(f"coverage = {tab.iloc[0, 2]}/{n1} = {cov:.4f}")
+print(f"support = {tab.iloc[0, 0]}/{n1} = {sup:.4f}")
+print(f"confidence = {sup:.4f} / {cov:.4f} = {conf:.3f}")
+print(f"P(Pain au chocolat) = {exp_:.4f}; lift = {conf:.3f} / {exp_:.4f} = {conf / exp_:.2f}")
+
+
+# Step 5: Apriori: frequent itemsets of each year
+print("\n----- STEP 5: APRIORI -----")
+
+
+def apriori(B, label):
+    X = B.values
+    names = list(B.columns)
+    frequent = {}
+    level = [(i,) for i in range(X.shape[1])]
+    k = 1
+    while level and k <= MAX_ITEMS:
+        kept = [(s, X[:, list(s)].all(axis=1).mean()) for s in level]
+        kept = [(s, v) for s, v in kept if v >= MIN_SUPPORT]
+        print(f"{label} L{k}: {len(level)} counted, {len(kept)} kept")
+        frequent.update(dict(kept))
+        # next level: join two kept sets that share their first k - 1 items,
+        # and count the new set only if all its smaller sets were kept
+        keys = sorted(s for s, _ in kept)
+        level = []
+        for a, b in combinations(keys, 2):
+            if a[:-1] == b[:-1]:
+                cand = tuple(sorted(set(a) | set(b)))
+                if all(sub in frequent for sub in combinations(cand, k)):
+                    level.append(cand)
+        k += 1
+    print(f"{label} frequent itemsets: {len(frequent)}")
+    return {tuple(names[i] for i in s): v for s, v in frequent.items()}
+
+
+F1 = apriori(B1, YEAR1)
+F2 = apriori(B2, YEAR2)
+
+
+# Step 6: rules of each year
+print("\n----- STEP 6: RULES -----")
+
+
+def make_rules(F):
+    rows = []
+    for itemset, sup in F.items():
+        if len(itemset) < 2:
+            continue
+        for res in itemset:
+            if res in SLOTS:                         # the time of day can be a condition, not a result to sell
+                continue
+            cond = tuple(i for i in itemset if i != res)
+            if all(c in SLOTS for c in cond) and len(cond) > 1:
+                continue
+            cov = F[cond]
+            conf = sup / cov
+            rows.append([" + ".join(cond), res, len(cond), cov, sup, conf, F[(res,)], conf / F[(res,)]])
+    return pd.DataFrame(rows, columns=["condition", "result", "n_conditions", "coverage", "support",
+                                       "confidence", "expected", "lift"])
+
+
+def keep_strong(R):
+    good = R[(R["confidence"] >= MIN_CONFIDENCE) & (R["lift"] >= MIN_LIFT)]
+    # a longer rule is kept only if it does better than every shorter rule with the same result
+    conf_of = {(frozenset(c.split(" + ")), r): v for c, r, v in zip(R["condition"], R["result"], R["confidence"])}
+
+    def improves(row):
+        cond = row["condition"].split(" + ")
+        for k_ in range(1, len(cond)):
+            for sub in combinations(cond, k_):
+                if conf_of.get((frozenset(sub), row["result"]), 0) >= row["confidence"]:
+                    return False
+        return True
+
+    good = good[good.apply(improves, axis=1)]
+    return good.sort_values(["support", "confidence"], ascending=False)
+
+
+R1 = make_rules(F1)
+R2 = make_rules(F2)
+S1 = keep_strong(R1)
+S2 = keep_strong(R2)
+print(f"{YEAR1}: {len(R1)} rules from the frequent itemsets, {len(S1)} strong rules")
+print(f"{YEAR2}: {len(R2)} rules from the frequent itemsets, {len(S2)} strong rules")
+print(f"\nstrong rules of {YEAR1}:")
+print(S1.round(3).to_string(index=False))
+
+
+# Step 7: rules that look good but are not (confidence high, lift below 1), and substitutes
+print("\n----- STEP 7: MISLEADING RULES AND SUBSTITUTES -----")
+
+mis = R1[(R1["confidence"] >= MIN_CONFIDENCE) & (R1["lift"] < 1)].sort_values("support", ascending=False)
+print(f"rules with confidence >= {MIN_CONFIDENCE:.0%} but lift < 1: {len(mis)}")
+print("by result:", mis["result"].value_counts().to_dict())
+print(mis.head(10).round(3).to_string(index=False))
+
+pairs = R1[(R1["n_conditions"] == 1) & ~R1["condition"].isin(SLOTS)].sort_values("lift")
+print("pairs bought together much less than by chance (lift < 0.5):")
+print(pairs[pairs["lift"] < 0.5].drop_duplicates("support").head(6).round(3).to_string(index=False))
+
+
+# Step 8: value of each strong rule and the marketing action
+print("\n----- STEP 8: VALUE OF THE RULES AND ACTIONS -----")
+
+# a rule is worth more when the result is expensive (a croissant is 1.10 EUR, a sandwich formula 6.50 EUR):
+# target = baskets with the condition but without the result = customers the action can reach
+# value of the action = target x conversion (example 10%) x price of the result
+def rule_money(B, d, cond, res, price_of):
+    c = B[cond.split(" + ")].all(axis=1)
+    both = c & B[res]
+    tickets = B.index[both]
+    revenue_together = d[d["ticket_number"].isin(tickets) & (d["article"] == res)]["revenue"].sum()
+    target = (c & ~B[res]).sum()
+    return both.sum(), revenue_together, target, target * CONVERSION * price_of.get(res, np.nan)
+
+
+d1 = df[df["year"] == YEAR1]
+d2 = df[df["year"] == YEAR2]
+price2 = d2.groupby("article")["price"].median()
+money = []
+for _, r in S1.iterrows():
+    both, rev, target, value = rule_money(B1, d1, r["condition"], r["result"], price1)
+    money.append([both, rev, target, price1.get(r["result"]), value])
+S1[["baskets_together", "revenue_of_result", "target_baskets", "price_result", "value_10pct"]] = money
+print(S1[["condition", "result", "support", "confidence", "lift", "baskets_together", "revenue_of_result",
+          "target_baskets", "price_result", "value_10pct"]].round(3).to_string(index=False))
+
+# one action for each group of rules (written after reading the rules above)
+BREADS = ["TRADITIONAL BAGUETTE", "BAGUETTE", "BANETTE", "FICELLE", "CEREAL BAGUETTE"]
+SWEETS = ["PAIN AUX RAISINS", "CHAUSSON AUX POMMES", "CROISSANT AMANDES", "COOKIE", "PAIN CHOCO AMANDES"]
+
+
+def action_of(cond, res):
+    cond = cond.split(" + ")
+    if res == "TARTELETTE":
+        return "D. Pastry corner"
+    if any(c in SWEETS for c in cond):
+        return "C. Mixed viennoiserie bag"
+    if any(c in BREADS for c in cond):
+        return "B. Croissant suggested with bread"
+    return "A. Viennoiserie duo"
+
+
+ACTIONS = {
+    "A. Viennoiserie duo": "croissant + pain au chocolat side by side and sold as a duo at a small discount, in the morning",
+    "B. Croissant suggested with bread": "the seller offers a croissant (or the missing viennoiserie) to morning bread buyers",
+    "C. Mixed viennoiserie bag": "a bag of 3 different viennoiseries (pain aux raisins, chausson, croissant, pain au chocolat)",
+    "D. Pastry corner": "eclairs and tartelettes shown together, with a '2 pastries' price",
+}
+S1["action"] = [action_of(c, r) for c, r in zip(S1["condition"], S1["result"])]
+print("\nrules and actions:")
+print(S1[["action", "condition", "result", "confidence", "lift", "target_baskets", "value_10pct"]]
+      .sort_values("action").round(3).to_string(index=False))
+for a, text in ACTIONS.items():
+    print(f"{a}: {text}")
+
+
+def group_money(B, d, rules, price_of):
+    # baskets reached by at least one rule of the group (no double counting)
+    together = pd.Series(False, index=B.index)
+    target = pd.Series(False, index=B.index)
+    for c, r in zip(rules["condition"], rules["result"]):
+        cond = B[c.split(" + ")].all(axis=1)
+        together |= cond & B[r]
+        target |= cond & ~B[r]
+    target &= ~together
+    results = rules["result"].unique()
+    lines = d[d["ticket_number"].isin(B.index[together]) & d["article"].isin(results)]
+    revenue = lines["revenue"].sum()
+    revenue_p1 = (lines["Quantity"] * lines["article"].map(price1)).sum()
+    value = target.sum() * CONVERSION * np.mean([price_of[r] for r in results])
+    return together.sum(), revenue, revenue_p1, target.sum(), value
+
+
+groups = []
+for a in ACTIONS:
+    rules_a = S1[S1["action"] == a]
+    g1 = group_money(B1, d1, rules_a, price1)
+    g2 = group_money(B2, d2, rules_a, price2)
+    groups.append([a, len(rules_a), *g1[:2], g1[3], g1[4], g2[0], g2[1], g2[2]])
+groups = pd.DataFrame(groups, columns=["action", "rules", "baskets1", "revenue1", "target1", "value1_10pct",
+                                       "baskets2", "revenue2", "revenue2_at_price1"])
+groups["baskets_change_%"] = (groups["baskets2"] / groups["baskets1"] - 1) * 100
+groups["revenue_change_%"] = (groups["revenue2"] / groups["revenue1"] - 1) * 100
+groups["volume_change_%"] = (groups["revenue2_at_price1"] / groups["revenue1"] - 1) * 100
+print("\nactions: baskets reached, revenue of the result products, and value of 10% more sales")
+print(groups.round(1).to_string(index=False))
+
+
+# Step 9: year 2: are the rules of year 1 still there?
+print("\n----- STEP 9: YEAR 2 -----")
+
+key1 = set(zip(S1["condition"], S1["result"]))
+key2 = set(zip(S2["condition"], S2["result"]))
+print(f"strong in both years: {len(key1 & key2)}, only {YEAR1}: {len(key1 - key2)}, only {YEAR2}: {len(key2 - key1)}")
+print(f"only {YEAR1}:", sorted(key1 - key2))
+print(f"only {YEAR2}:", sorted(key2 - key1))
+
+
+def measures(B, cond, res):
+    c = B[cond.split(" + ")].all(axis=1)
+    cov = c.mean()
+    sup = (c & B[res]).mean()
+    conf = sup / cov if cov > 0 else np.nan
+    return sup, conf, conf / B[res].mean()
+
+
+compare = []
+for _, r in S1.iterrows():
+    s2, c2, l2 = measures(B2, r["condition"], r["result"])
+    both2, rev2_, target2, _ = rule_money(B2, d2, r["condition"], r["result"], price2)
+    # revenue of year 2 at year-1 prices: only the change in volume
+    tickets2 = B2.index[B2[r["condition"].split(" + ")].all(axis=1) & B2[r["result"]]]
+    lines2 = d2[d2["ticket_number"].isin(tickets2) & (d2["article"] == r["result"])]
+    rev2_p1 = (lines2["Quantity"] * price1.get(r["result"], np.nan)).sum()
+    compare.append([r["condition"], r["result"], r["support"], s2, r["confidence"], c2, r["lift"], l2,
+                    r["baskets_together"], both2, r["revenue_of_result"], rev2_, rev2_p1])
+compare = pd.DataFrame(compare, columns=["condition", "result", "sup1", "sup2", "conf1", "conf2", "lift1", "lift2",
+                                         "baskets1", "baskets2", "revenue1", "revenue2", "revenue2_at_price1"])
+compare["revenue_change_%"] = (compare["revenue2"] / compare["revenue1"] - 1) * 100
+compare["volume_change_%"] = (compare["revenue2_at_price1"] / compare["revenue1"] - 1) * 100
+print(compare.round(3).to_string(index=False))
+
+print(f"\nstrong rules of {YEAR2} that were not strong in {YEAR1}:")
+print(S2[[k not in key1 for k in zip(S2["condition"], S2["result"])]].round(3).to_string(index=False))
+
+
+# Step 10: revenue of both years, by action
+print("\n----- STEP 10: REVENUE OF BOTH YEARS -----")
+
+print("rules of each action in both years:")
+compare["action"] = [action_of(c, r) for c, r in zip(compare["condition"], compare["result"])]
+compare["strong_in_2022"] = [k in key2 for k in zip(compare["condition"], compare["result"])]
+print(compare[["action", "condition", "result", "conf1", "conf2", "baskets1", "baskets2", "strong_in_2022"]]
+      .sort_values("action").round(3).to_string(index=False))
+print("\nactions, both years (see step 8):")
+print(groups[["action", "baskets1", "baskets2", "revenue1", "revenue2", "revenue2_at_price1",
+              "baskets_change_%", "revenue_change_%", "volume_change_%"]].round(1).to_string(index=False))
+
+# the viennoiserie duo without double counting: baskets with both croissant and pain au chocolat
+for B, d, y in [(B1, d1, YEAR1), (B2, d2, YEAR2)]:
+    t = B.index[B["CROISSANT"] & B["PAIN AU CHOCOLAT"]]
+    lines = d[d["ticket_number"].isin(t) & d["article"].isin(["CROISSANT", "PAIN AU CHOCOLAT"])]
+    print(f"{y}: {len(t)} baskets with both; croissant + pain au chocolat revenue in them: "
+          f"{lines['revenue'].sum():,.0f} EUR; at {YEAR1} prices: "
+          f"{(lines['Quantity'] * lines['article'].map(price1)).sum():,.0f} EUR")
+
+
+# Step 11: figures and files
+print("\n----- STEP 11: FIGURES AND FILES -----")
+
+lab = (compare["condition"].str.title() + " → " + compare["result"].str.title()).str.replace(" Au ", " au ").str.replace(" Aux ", " aux ")
+fig, axes = plt.subplots(1, 2, figsize=(14, 6), sharey=True)
+y = np.arange(len(compare))
+axes[0].barh(y + 0.2, compare["conf1"] * 100, 0.4, color=C1, label=f"{YEAR1}")
+axes[0].barh(y - 0.2, compare["conf2"] * 100, 0.4, color=C2, label=f"{YEAR2}")
+axes[0].axvline(MIN_CONFIDENCE * 100, color=C_DARK, ls="--", lw=1.2)
+axes[0].set_xlabel("confidence (%)")
+axes[0].set_yticks(y, lab)
+axes[0].legend()
+axes[1].barh(y + 0.2, compare["baskets1"], 0.4, color=C1, label=f"{YEAR1}")
+axes[1].barh(y - 0.2, compare["baskets2"], 0.4, color=C2, label=f"{YEAR2}")
+axes[1].set_xlabel("baskets with the condition and the result")
+axes[0].invert_yaxis()
+fig.suptitle(f"The strong rules of {YEAR1}, measured again in {YEAR2}")
+save("step11_rules_two_years.png")
+
+fig, ax = plt.subplots(figsize=(10, 6))
+ax.scatter(R1["support"] * 100, R1["confidence"] * 100, c=np.where(R1["lift"] >= 1, C2, C1), s=22, alpha=0.7)
+ax.axhline(MIN_CONFIDENCE * 100, color=C_DARK, ls="--", lw=1.2)
+ax.axvline(MIN_SUPPORT * 100, color=C_DARK, ls=":", lw=1.2)
+ax.set_xscale("log")
+ax.set_xticks([0.3, 0.5, 1, 2, 5, 10, 20], ["0.3", "0.5", "1", "2", "5", "10", "20"])
+ax.set_xlabel("support (%, log scale)")
+ax.set_ylabel("confidence (%)")
+ax.set_title(f"All {len(R1)} rules of {YEAR1} (red = lift above 1, blue = below 1)")
+save("step11_rules_scatter.png")
+
+fig, ax = plt.subplots(figsize=(9, 5.5))
+vals = [rev1, rev2_at_price1, rev2]
+bars = ax.bar([f"Jan-Sep {YEAR1}", f"Jan-Sep {YEAR2}\nat {YEAR1} prices", f"Jan-Sep {YEAR2}"], vals,
+              color=[C1, "#9aa3ab", C2])
+for b_, v in zip(bars, vals):
+    ax.text(b_.get_x() + b_.get_width() / 2, v, f"{v:,.0f} €", ha="center", va="bottom")
+ax.set_ylim(min(vals) * 0.9, max(vals) * 1.03)
+ax.set_ylabel("revenue (EUR)")
+ax.set_title("Revenue: more money in 2022 only because prices went up")
+save("step11_revenue.png")
+
+fig, ax = plt.subplots(figsize=(11, 5.5))
+y = np.arange(len(groups))
+ax.barh(y + 0.2, groups["revenue1"], 0.4, color=C1, label=f"Jan-Sep {YEAR1}")
+ax.barh(y - 0.2, groups["revenue2_at_price1"], 0.4, color=C2, label=f"Jan-Sep {YEAR2} (at {YEAR1} prices)")
+for i, (v1, v2) in enumerate(zip(groups["revenue1"], groups["revenue2_at_price1"])):
+    ax.text(max(v1, v2) * 1.01, i, f"{(v2 / v1 - 1) * 100:+.0f}%", va="center")
+ax.set_yticks(y, groups["action"])
+ax.invert_yaxis()
+ax.set_xlabel("revenue of the result products in the baskets reached by the rules (EUR)")
+ax.legend(loc="lower right")
+ax.set_title("Each action: money of its rules in both years, same prices")
+save("step11_actions_two_years.png")
+
+S1.to_csv("strong_rules_2021.csv", index=False)
+S2.to_csv("strong_rules_2022.csv", index=False)
+compare.to_csv("rules_2021_vs_2022.csv", index=False)
+print("saved: figures and 3 csv files")
